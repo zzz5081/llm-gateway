@@ -1,15 +1,17 @@
-# LLM 调用网关 + 用量统计
+# LLM 调用网关 + 用量统计 + RAG 检索问答
 
 [![tests](https://github.com/zzz5081/llm-gateway/actions/workflows/test.yml/badge.svg)](https://github.com/zzz5081/llm-gateway/actions/workflows/test.yml)
 
 一个基于 **FastAPI** 的大模型统一调用服务：给内部多个应用提供「统一调大模型」的后端能力 ——
-**集中管理调用、记录 token 与费用、查询用量**。
+**集中管理调用、记录 token 与费用、查询用量**；
+并在这条主线上加了一条 **RAG 检索问答** 业务线（上传文档 → BM25 检索 → 调大模型生成 → 返回答案 + 引用来源）。
 
 🌐 **线上演示**：<http://1.15.229.209:8000/docs> （腾讯云轻量 · Docker 三容器编排）
 
 > 个人学习项目。技术栈与项目结构按生产后端的方式组织：鉴权、记账、限流、缓存、异常分支、接口测试、CI、容器化部署。
 >
-> ⚠️ 演示环境跑的是 `LLM_MODE=mock`（不调真实 API、不产生费用），里面是测试数据。
+> ⚠️ 演示环境跑的是 `LLM_MODE=real`（**真调 DeepSeek**，一次问答约 `$0.00005`）；测试与 CI 用 `LLM_MODE=mock`（零成本、可离线）。
+> 注册是开放的，如果你试了 `/v1/rag/ask`，那就是真的花掉了一点点钱 —— 请手下留情 🙂
 
 ---
 
@@ -32,6 +34,9 @@
 | `GET /auth/me` | 查当前用户 |
 | `POST /v1/chat` | **转发到 LLM，并把 token / 费用落库记账** |
 | `GET /v1/usage` | **查用量：今日/本月 × 成功/失败 + 总 token + 总花费** |
+| `POST /v1/rag/documents` | **上传文档（自动切块入库）** |
+| `GET /v1/rag/documents` | **文档列表（带切块数）** |
+| `POST /v1/rag/ask` | **提问 → 检索 → 生成 → 返回答案 + 引用来源** |
 
 ---
 
@@ -248,6 +253,73 @@ def clean_redis():
 
 ---
 
+## RAG 业务线：检索增强问答
+
+不是另起一个项目，而是**在网关上扩展一条业务线**：`POST /v1/rag/ask` 复用已有的 JWT 鉴权 / 限流 / 记账 / usage 统计，
+中间插入「检索」这一段。
+
+```
+上传: content -> split_text 切块 -> documents + chunks 落库
+提问: question -> tokenize -> BM25 只在「自己的 chunks」上打分 -> top_k
+      -> 拼 prompt（带编号 + 出处）-> 调 DeepSeek -> 答案 + sources
+```
+
+### 四个模块（都不依赖向量库）
+
+| 模块 | 做什么 | 关键点 |
+|---|---|---|
+| `rag/splitter.py` | 切块 | `max_chars=500` / `overlap=80`，单游标；`overlap >= max_chars` 直接 `ValueError` |
+| `rag/tokenizer.py` | 中文分词 | 先按字符过滤标点空白 → `jieba.lcut` → 再按词过滤停用词（**两种粒度不能混进同一个循环**） |
+| `rag/bm25.py` | 打分 | 自己实现 IDF / TF 饱和 / 长度归一化，`k1=1.5 b=0.75`；`min_score` 是**含边界**（`>=`） |
+| `rag/retriever.py` | 组装 sources | 只在自己的文档里检索（`user_id` 来自 token，请求体里没有这个字段） |
+| `rag/prompts.py` | 拼 prompt | 每块写成 `[1]《标题》第N块`，`=== 资料 ===` 分隔 |
+| `rag/generator.py` | 调大模型 | 复用 `chat_completion`，跟着 `LLM_MODE=mock\|real` 走 |
+
+**为什么一期不上向量检索**：先把链路用最低成本跑通、拿到一个**可测量的召回率 baseline**，
+二期换向量检索才有「换完到底涨了多少」的对比。直接上向量库，就只剩一句「我做了个 RAG」。
+
+### 召回评测（有实测数字，不是「我做了」）
+
+13 道标注题（10 道词面可命中 + 3 道同义改写）+ 3 个负样本，语料是项目设计文档（4128 字 → 10 块）：
+
+| 类别 | hit@1 | hit@3 |
+|---|---|---|
+| lexical（10 题） | 7/10 | **9/10** |
+| synonym（3 题） | 0/3 | 0/3 |
+| 负样本（3 题） | — | **0 误命中** |
+
+3 个 hit@1 没命中的，逐个查了原因（这是比分数更值钱的部分）：
+
+1. **通用词被分散**：「服务」只指向块 0、「跑」只指向块 7 → BM25 的分数被拉走（期望的块只排到第 4）
+2. **块边界**：`overlap=80` 让相邻块有重复内容，两块分数只差 **0.12**（1.5612 vs 1.4390）
+3. **同一段文字同时出现在相邻两块里** → top1 变成抛硬币
+
+然后做了 20 组 `k1 × b` 参数扫描（k1 ∈ {0.9,1.2,1.5,2.0,3.0} × b ∈ {0.0,0.5,0.75,1.0}）：
+
+- **结果几乎完全一样**（除 `b=0` 掉到 5/10、8/10）
+- → 结论：**瓶颈不在调参，在词面匹配本身** —— 这就是二期上向量检索的根据
+- → 反向验证：关掉长度归一化会掉一题 → 那个 norm 公式真的在干活
+
+### 三个可以讲的设计点
+
+1. **引用溯源**：回答里的 `[1]` 对应 `sources[0]`（`doc_title` / `chunk_idx` / `score` / `text_snippet`）。
+   没有引用就分不清「模型编的」和「资料里有的」
+2. **降级**：DeepSeek 挂了（或 key 没配）→ 返回检索结果 + 提示文案，**不返 500**（有 monkeypatch 测试）
+3. **按接口分限流 scope**：key 是 `rl:{scope}:{user_id},{bucket}`，`chat=10 / upload=10 / ask=5`
+   —— ask 更贵、更慢，所以限得更严
+
+### 测试
+
+`tests/test_rag.py` 10 个用例：无 token → 401 / 空内容 → 400 / 正常返回 sources /
+无命中时 sources 为空 / **越权隔离**（用户 B 有自己的文档时，也检索不到 A 的）/
+生成服务挂了 → 降级（不返 500）。
+
+`rag/` 里另有 **4 个独立验收脚本**（`验收_第1步.py` … `验收_第4步.py`，共 87 条断言）
+和评测脚本（`eval.py` / `eval_params.py` / `评测集自检.py`）——
+**不依赖 pytest 也能跑**，用来交叉验证 pytest 没盖到的地方（比如边界组合、随机输入的暴力对拍）。
+
+---
+
 ## 怎么跑起来
 
 ### 1. 建库和账号
@@ -271,10 +343,13 @@ pip install -r requirements.txt
 ```
 APP_SECRET=<随机字符串，用于签发 JWT>
 DATABASE_URL=mysql+pymysql://dev:你的密码@localhost/llm_gateway_db?charset=utf8mb4
-LLM_MODE=mock
+LLM_MODE=mock          # mock=不花钱不联网；real=真调上游
+DEEPSEEK_API_KEY=      # 只有 LLM_MODE=real 时才需要
 ```
 
-> `.env` 已在 `.gitignore` 里，不会被提交。
+> `.env` 已在 `.gitignore` 里，不会被提交，也不会进镜像（`.dockerignore` 也排除了它）。
+> 缺 `DEEPSEEK_API_KEY` 时 `_real_call` 会直接抛 `RuntimeError("DEEPSEEK_API_KEY 没设置")`，
+> 不会静默失败 —— 这让「key 没传进容器」这种问题一眼可见。
 
 ### 4. 建表并起服务
 
@@ -291,6 +366,24 @@ python -m uvicorn main:app --reload
 python try_chat.py                              # 调一次 /v1/chat
 python try_chat.py --usage                      # 查自己的用量
 python try_chat.py --usage --user 用户名:密码     # 查指定用户的用量
+```
+
+RAG 那条线（`/docs` 里也能直接点，或用 `rag/rag_demo.py` 串一遍全链路）：
+
+```bash
+# 1) 注册 + 登录拿 token
+# 2) 上传一篇文档
+curl -X POST http://127.0.0.1:8000/v1/rag/documents \
+     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"title":"测试文档","content":"检索用 BM25，分词用 jieba，暗号是紫菜蛋花汤。"}'
+#    -> {"doc_id":1,"chunks":1}
+
+# 3) 提问
+curl -X POST http://127.0.0.1:8000/v1/rag/ask \
+     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"question":"暗号是什么？"}'
+#    -> {"answer":"暗号是紫菜蛋花汤 [1]",
+#        "sources":[{"doc_title":"测试文档","chunk_idx":0,"score":0.86,"text_snippet":"..."}]}
 ```
 
 > `try_chat.py` 是手测工具，用 httpx 直接打接口。
@@ -546,19 +639,33 @@ curl -X POST localhost:8000/auth/register \
 ```
 .
 ├── main.py            应用入口：路由挂载 / CORS / 请求耗时中间件
-├── db.py              ORM 模型（users / api_calls）+ 引擎 + Session
+├── db.py              ORM 模型（users / api_calls / documents / chunks）+ 引擎 + Session
 ├── security.py        bcrypt 哈希 + JWT 签发与校验
 ├── deps.py            get_current_user 依赖（HTTPBearer）
 ├── schemas.py         Pydantic 请求/响应模型
 ├── llm_client.py      LLM 调用层（mock / real 可切换）+ 计费
-├── ratelimit.py       Redis 固定窗口限流（INCR + 桶号进 key）
+├── ratelimit.py       Redis 固定窗口限流（INCR + 桶号进 key，按接口分 scope）
 ├── routers/
 │   ├── auth.py        注册 / 登录 / me
 │   ├── chat.py        POST /v1/chat（限流 → 缓存 → LLM → 记账）
-│   └── usage.py       GET  /v1/usage
-├── tests/             pytest 接口测试（5 个文件，16 个用例）
+│   ├── usage.py       GET  /v1/usage
+│   └── rag.py         POST/GET /v1/rag/documents + POST /v1/rag/ask
+├── rag/               RAG 业务线
+│   ├── splitter.py     切块（单游标 + overlap）
+│   ├── tokenizer.py    中文分词（字符级过滤 → jieba → 停用词）
+│   ├── bm25.py         BM25 打分（自己实现）
+│   ├── retriever.py    读块 → 分词 → 打分 → 组装 sources
+│   ├── prompts.py      拼 prompt（编号 + 出处）
+│   ├── generator.py    调大模型生成
+│   ├── schemas.py      请求/响应模型
+│   ├── 评测集.json      13 道标注题 + 3 个负样本
+│   ├── eval.py         hit@1 / hit@3（按 lexical / synonym 分档）
+│   ├── eval_params.py  k1 × b 参数扫描
+│   └── 验收_第1~4步.py  4 个独立验收脚本（共 87 条断言，不依赖 pytest）
+├── tests/             pytest 接口测试（7 个文件，30 个用例）
 ├── conftest.py        fixture：client / cleanup / temp_user / auth_user / make_user
 │                      + autouse 的 clean_redis（清缓存和限流计数器）
+├── .github/workflows/ GitHub Actions CI（services 起 MySQL + Redis → 建表 → pytest）
 ├── Dockerfile         6 条指令；requirements.txt 单独 COPY 以利用层缓存
 ├── .dockerignore      排除 .env（密钥不进镜像）/ tests / __pycache__
 ├── docker-compose.yml app + mysql + redis 三服务编排
@@ -572,17 +679,22 @@ curl -X POST localhost:8000/auth/register \
 
 ## 还没做的
 
-- [ ] 真实 LLM 调用（`_real_call` 目前抛 `NotImplementedError`，计划接 OpenAI 兼容接口）
-- [ ] **`/health` 现在是「假健康检查」** —— 它不检查 MySQL / Redis，数据库挂了照样返回 200。
-      要做成真探活：ping 一下 MySQL 和 Redis 再返回
-- [ ] 限流补测试（窗口传小 + `sleep`，或用 `monkeypatch` 固定 `time.time`）
+- [ ] **RAG 二期：向量检索 + rerank** —— 一期 BM25 已有 baseline（hit@3 = 9/10），换向量检索才有对比
+- [ ] RAG：PDF 解析 / 多轮对话 / 前端界面（一期明确不做）
+- [ ] 探活加超时 —— 数据库卡住时 `/health` 也会卡住，负载均衡的探活请求会堆积
 - [ ] 429 响应加 `Retry-After` 头，让客户端知道要等多久
-- [ ] `ratelimit.py` 的 key 改成冒号分层（现在是 `rl:1,12345678`，`KEYS rl:1:*` 匹配不到）
+- [ ] 限流补测试（窗口传小 + `sleep`，或用 `monkeypatch` 固定 `time.time`）
 - [ ] 滑动窗口 / 令牌桶（解决固定窗口的「边界双倍」）
-- [ ] 镜像统一成一个 tag（现在 `v1` / `v2` 并存，容易拿错 —— 这个坑实际踩过）
+- [ ] 多模型路由（目前只接了一家上游；`PRICE` 白名单里留着 `gpt-4o-mini` 是为了 mock 模式和历史记账）
+- [ ] 镜像 tag 现在有 `v1`…`v6`（每次发布一个新 tag，便于回滚，但也容易拿错 —— 已用
+      `docker run --rm <img> grep 关键字 /app/xxx.py` 校验镜像里的代码来兜底）
 - [ ] Alembic 迁移（目前用 `reset_db.py` 重建，生产环境必须用迁移工具）
 - [ ] 金额精度口径统一（接口返回 7 位小数，数据库 `NUMERIC(10,6)` 存 6 位，需要对账策略）
 - [ ] CI/CD：push 到 GitHub 自动构建镜像并部署
+
+> 已完成的原计划项（留个记录）：真实 LLM 调用（`_real_call`，接 OpenAI 兼容接口，线上跑 `LLM_MODE=real`）、
+> `/health` 改成真探活（查 MySQL + Redis，挂了返 503）、限流 key 改冒号分层并**按接口分 scope**、
+> 注册接口偶发 500（`pool_pre_ping`）、缓存只缓 `temperature == 0`。
 
 ---
 
