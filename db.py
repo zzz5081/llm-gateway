@@ -6,6 +6,8 @@ import datetime
 from decimal import Decimal
 from sqlalchemy import Numeric
 from sqlalchemy import Index
+from sqlalchemy import Integer
+from sqlalchemy import Text
 # 连接串从环境变量读，本地开发用默认值；生产环境用 DATABASE_URL 覆盖
 URL = os.environ.get(
     "DATABASE_URL",
@@ -57,4 +59,23 @@ class ApiCall(Base):
     completion_tokens: Mapped[int] = mapped_column(server_default="0")
     cost :Mapped[Decimal] = mapped_column(Numeric(10,6),server_default="0")
     status: Mapped[str] = mapped_column(String(20),server_default="success")
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime,server_default=func.now())
+
+class Documents(Base):
+    __tablename__ = "documents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    title: Mapped[str] = mapped_column(String(200))
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime,server_default=func.now())
+
+class Chunks(Base):
+    __tablename__ = "chunks"
+    __table_args__ = (
+        Index("ix_chunks_doc","doc_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    doc_id: Mapped[int] = mapped_column(ForeignKey("documents.id"))
+    idx: Mapped[int] = mapped_column(Integer,default=0)
+    text: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime,server_default=func.now())

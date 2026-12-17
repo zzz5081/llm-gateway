@@ -27,7 +27,7 @@ def chat(
     if body.model not in PRICE:
         raise HTTPException(422,"不支持你的模型")
     # 限流
-    ok,used = allow(current_user.id,limit=10,window=60)
+    ok,used = allow(current_user.id,limit=10,window=60,scope='chat')
     if not ok:
         raise HTTPException(429,f"请求太频繁 (已用{used}次, 上限 10 次/分钟 )")
     ck = None

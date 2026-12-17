@@ -1,0 +1,31 @@
+{
+  "_说明": "召回评测集。expect = 答案所在块的编号（0 起，对应 max_chars=500 / overlap=80 这套切分）",
+  "_警告": "改 max_chars 或 overlap 会让所有 expect 失效，必须重新标注",
+  "_kind解释": "lexical = 问题的词至少有一个出现在答案块里（BM25 有可能命中）；synonym = 词面完全不重叠（BM25 必然 0 分，这是 baseline 的天花板，也是二期换向量检索的理由）",
+  "_expect类型": "可以是一个整数，也可以是数组（答案横跨多块时，命中其中任意一块都算 hit）",
+  "corpus_file": "项目2_RAG_设计文档.md",
+  "corpus_title": "RAG 设计文档",
+  "max_chars": 500,
+  "overlap": 80,
+  "items": [
+    { "q": "复用网关已有的哪些能力", "expect": 0, "kind": "lexical" },
+    { "q": "这个服务跑在几个容器里", "expect": 1, "kind": "lexical" },
+    { "q": "为什么不装 torch 和向量库", "expect": 2, "kind": "lexical" },
+    { "q": "数据库要新建哪几张表", "expect": 3, "kind": "lexical" },
+    { "q": "文档为什么要切块", "expect": 4, "kind": "lexical" },
+    { "q": "怎么保证模型不瞎编", "expect": 5, "kind": "lexical" },
+    { "q": "模块划分有哪些文件", "expect": [5, 6], "kind": "lexical" },
+    { "q": "验收标准有哪几条", "expect": 7, "kind": "lexical" },
+    { "q": "一期明确不做什么", "expect": 8, "kind": "lexical" },
+    { "q": "挂了怎么办", "expect": 9, "kind": "lexical" },
+
+    { "q": "这个项目一共打算花多少天", "expect": 8, "kind": "synonym" },
+    { "q": "怎么计算花费", "expect": 9, "kind": "synonym" },
+    { "q": "怎么防止回答里出现编造的内容", "expect": 5, "kind": "synonym" }
+  ],
+  "negatives": [
+    "明天中午吃什么",
+    "今晚上多久睡觉",
+    "怎么节约时间"
+  ]
+}

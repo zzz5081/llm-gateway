@@ -64,6 +64,22 @@ def cleanup():
     with db.engine.begin() as conn:
         for n in names:
                         # ① 先删账本（外键 RESTRICT，顺序不能反）
+                        # chunks -> documents -> api_calls -> users
+            conn.execute(
+                text(
+                    "DELETE FROM chunks WHERE doc_id IN "
+                    "(SELECT id FROM documents WHERE user_id = "
+                    "(SELECT id FROM users WHERE username = :u))"
+                ),    
+                {"u": n},
+            )
+            conn.execute(
+                text(
+                    "DELETE FROM documents WHERE user_id IN "
+                    "(SELECT id FROM users WHERE username = :u)"
+                ),
+                {"u": n},
+            )
             conn.execute(
                 text(
                     "DELETE FROM api_calls WHERE user_id = "

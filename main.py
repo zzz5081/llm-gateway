@@ -4,13 +4,14 @@ from routers.chat import router as chat_router
 import time 
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
-from routers.usage import router as usage_route
+from routers.usage import router as usage_router
 from fastapi import Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from db import get_db
 from ratelimit import r
 import logging
+from routers.rag import router as rag_router
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,8 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(chat_router)
-app.include_router(usage_route)
+app.include_router(usage_router)
+app.include_router(rag_router)
 
 @app.get("/health")
 def health(db: Session = Depends(get_db)):

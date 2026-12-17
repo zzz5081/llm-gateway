@@ -22,7 +22,7 @@ def test_chat_success(client, auth_user):
     assert rows[0].status == "success"
     assert rows[0].prompt_tokens == 4
     assert rows[0].completion_tokens == 20
-    assert rows[0].model == "gpt-4o-mini"
+    assert rows[0].model == "deepseek-chat"   # 12/17: DEFAULT_MODEL 改成 deepseek-chat
     # cost 是 Decimal，和 0.0000126 比会不等（库里是 0.000013）
     # → 别硬编码，验"大于 0"就行
     assert rows[0].cost > 0

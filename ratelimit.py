@@ -13,7 +13,7 @@ REDIS_PORT = int(os.environ.get("REDIS_PORT",6379))
 r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
 
 
-def allow(user_id: int, limit: int = 10, window: int = 60) -> tuple[bool, int]:
+def allow(user_id: int, limit: int = 10, window: int = 60,scope: str ='default') -> tuple[bool, int]:
     """
     返回 (是否放行, 当前窗口内已用了多少次)
 
@@ -22,7 +22,7 @@ def allow(user_id: int, limit: int = 10, window: int = 60) -> tuple[bool, int]:
     # TODO 1: 算桶号
     bucket = int(time.time()) // window
     # TODO 2: 拼 key
-    key = f"rl:{user_id},{bucket}"
+    key = f"rl:{scope}:{user_id},{bucket}"
     # TODO 3: INCR
     n = r.incr(key)
     # TODO 4: 只在 n == 1 时 EXPIRE
